@@ -1,5 +1,7 @@
+import random
 import numpy as np
-from multiprocessing import Process, Queue
+import torch
+from torch.utils.data import Dataset, DataLoader
 
 
 def random_neq(l, r, s):
@@ -9,59 +11,54 @@ def random_neq(l, r, s):
     return t
 
 
-def sample_function(user_train, usernum, itemnum, batch_size, maxlen, result_queue, SEED):
-    def sample():
+class SeqDataset(Dataset):
+    def __init__(self, user_train, usernum, itemnum, maxlen):
+        self.user_train = user_train
+        self.usernum = usernum
+        self.itemnum = itemnum
+        self.maxlen = maxlen
+        # approximate size
+        self.users = list(user_train.keys())
 
-        user = np.random.randint(1, usernum + 1)
-        while len(user_train[user]) <= 1: user = np.random.randint(1, usernum + 1)
+    def __len__(self):
+        return len(self.users) * 10
 
-        seq = np.zeros([maxlen], dtype=np.int32)
-        pos = np.zeros([maxlen], dtype=np.int32)
-        neg = np.zeros([maxlen], dtype=np.int32)
-        nxt = user_train[user][-1]
-        idx = maxlen - 1
+    def __getitem__(self, idx):
+        # random sample similar to original
+        user = np.random.randint(1, self.usernum + 1)
+        while user not in self.user_train or len(self.user_train[user]) <= 1:
+            user = np.random.randint(1, self.usernum + 1)
 
-        ts = set(user_train[user])
-        for i in reversed(user_train[user][:-1]):
-            seq[idx] = i
-            pos[idx] = nxt
-            if nxt != 0: neg[idx] = random_neq(1, itemnum + 1, ts)
+        seq = np.zeros([self.maxlen], dtype=np.int64)
+        pos = np.zeros([self.maxlen], dtype=np.int64)
+        neg = np.zeros([self.maxlen], dtype=np.int64)
+        nxt = self.user_train[user][-1]
+        idx2 = self.maxlen - 1
+
+        ts = set(self.user_train[user])
+        for i in reversed(self.user_train[user][:-1]):
+            seq[idx2] = i
+            pos[idx2] = nxt
+            if nxt != 0:
+                neg[idx2] = random_neq(1, self.itemnum + 1, ts)
             nxt = i
-            idx -= 1
-            if idx == -1: break
+            idx2 -= 1
+            if idx2 == -1:
+                break
 
-        return (user, seq, pos, neg)
-
-    np.random.seed(SEED)
-    while True:
-        one_batch = []
-        for i in range(batch_size):
-            one_batch.append(sample())
-
-        result_queue.put(zip(*one_batch))
+        return user, seq, pos, neg
 
 
-class WarpSampler(object):
-    def __init__(self, User, usernum, itemnum, batch_size=64, maxlen=10, n_workers=1):
-        self.result_queue = Queue(maxsize=n_workers * 10)
-        self.processors = []
-        for i in range(n_workers):
-            self.processors.append(
-                Process(target=sample_function, args=(User,
-                                                      usernum,
-                                                      itemnum,
-                                                      batch_size,
-                                                      maxlen,
-                                                      self.result_queue,
-                                                      np.random.randint(2e9)
-                                                      )))
-            self.processors[-1].daemon = True
-            self.processors[-1].start()
+def collate_fn(batch):
+    users, seqs, poss, negs = zip(*batch)
+    users = np.array(users, dtype=np.int64)
+    seqs = np.stack(seqs)
+    poss = np.stack(poss)
+    negs = np.stack(negs)
+    return users, seqs, poss, negs
 
-    def next_batch(self):
-        return self.result_queue.get()
 
-    def close(self):
-        for p in self.processors:
-            p.terminate()
-            p.join()
+def get_dataloader(user_train, usernum, itemnum, batch_size=64, maxlen=50, num_workers=4):
+    dataset = SeqDataset(user_train, usernum, itemnum, maxlen)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_fn)
+
